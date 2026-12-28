@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.1.1"
+SCRIPT_VERSION="1.1.2"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh"
 UPDATE_URL="${DEFAULT_UPDATE_URL}"
 STATE_FILE="/etc/vps-stealth-init.conf"
@@ -163,26 +163,7 @@ self_update() {
     echo ""
     echo -e "${BOLD}>>> 检查并更新脚本（当前版本: v${SCRIPT_VERSION}）${NC}"
     local url="${UPDATE_URL:-${DEFAULT_UPDATE_URL}}"
-    local input_url=""
-
-    if [[ "${url}" == *"<USER>"* || "${url}" == *"<REPO>"* ]]; then
-        warn "尚未配置 GitHub Raw 更新地址。"
-        tty_read input_url "请输入脚本的 GitHub Raw 地址 (https://raw.githubusercontent.com/.../vps-init.sh): "
-        [[ -z "${input_url}" ]] && { warn "已取消更新。"; return 0; }
-        url="${input_url}"
-    else
-        echo -e "  当前更新源: ${CYAN}${url}${NC}"
-        tty_read input_url "直接回车使用当前地址，或粘贴新的 Raw 地址: "
-        [[ -n "${input_url}" ]] && url="${input_url}"
-    fi
-
-    if ! [[ "${url}" =~ ^https?:// ]]; then
-        err "地址格式无效（需以 http:// 或 https:// 开头）。"
-        return 1
-    fi
-
-    UPDATE_URL="${url}"
-    save_state
+    echo -e "  更新源: ${CYAN}${url}${NC}"
 
     local self_path=""
     if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
