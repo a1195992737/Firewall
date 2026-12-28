@@ -2,13 +2,13 @@
 # vps-stealth-init: Debian/Ubuntu VPS 隐身加固与运维交互菜单脚本
 # 运行方式:
 #   直接运行进入中文交互菜单: bash vps-init.sh
-#   支持一键拉取运行:         bash <(curl -fsSL https://raw.githubusercontent.com/<USER>/<REPO>/main/vps-init.sh)
+#   支持一键拉取运行:         bash <(curl -fsSL https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh)
 #   也兼容无交互命令行参数:   bash vps-init.sh --allow-ip 47.76.142.39,89.185.26.73 --ssh-port 55555
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.1.0"
-DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/<USER>/<REPO>/main/vps-init.sh"
+SCRIPT_VERSION="1.1.1"
+DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh"
 UPDATE_URL="${DEFAULT_UPDATE_URL}"
 STATE_FILE="/etc/vps-stealth-init.conf"
 
