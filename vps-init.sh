@@ -7,8 +7,10 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.1.2"
-DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh"
+SCRIPT_VERSION="1.1.3"
+DEFAULT_REPO="a1195992737/Firewall"
+DEFAULT_BRANCH="main"
+DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/${DEFAULT_REPO}/${DEFAULT_BRANCH}/vps-init.sh"
 UPDATE_URL="${DEFAULT_UPDATE_URL}"
 STATE_FILE="/etc/vps-stealth-init.conf"
 
@@ -173,12 +175,26 @@ self_update() {
         warn "当前通过管道/进程替换运行，将把最新脚本安装至 ${self_path}（之后可直接输入 vps-init 启动）。"
     fi
 
-    local tmp_file
+    local tmp_file fetch_url latest_sha=""
     tmp_file="$(mktemp /tmp/vps-init-update.XXXXXX)"
+    fetch_url="${url}?_t=$(date +%s)"
+
+    # Bypass raw.githubusercontent.com 5-min branch CDN cache via latest commit SHA
+    if [[ "${url}" == "${DEFAULT_UPDATE_URL}" ]]; then
+        latest_sha="$(curl -fsSL --connect-timeout 10 --max-time 15 \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${DEFAULT_REPO}/commits/${DEFAULT_BRANCH}" 2>/dev/null \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null || true)"
+        if [[ "${latest_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            fetch_url="https://raw.githubusercontent.com/${DEFAULT_REPO}/${latest_sha}/vps-init.sh"
+            log "已定位最新提交: ${latest_sha:0:10}（绕过 CDN 缓存）"
+        fi
+    fi
+
     log "正在从 GitHub 下载最新脚本..."
-    if ! curl -fsSL --connect-timeout 15 --max-time 30 "${url}" -o "${tmp_file}"; then
+    if ! curl -fsSL --connect-timeout 15 --max-time 30 -H "Cache-Control: no-cache" "${fetch_url}" -o "${tmp_file}"; then
         rm -f "${tmp_file}"
-        err "下载失败，请检查网络或确认 GitHub Raw 地址正确。"
+        err "下载失败，请检查网络或确认 GitHub 地址正确。"
         return 1
     fi
 
