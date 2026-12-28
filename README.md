@@ -1,4 +1,24 @@
+# vps-stealth-init
 
+适用于 **Debian 12/13** 和 **Ubuntu 22.04/24.04** 的新购 VPS 隐身加固与一键初始化中文交互面板，防止干净 IP 因开放端口暴露被全网扫描器探测和标记。
+
+## 一键启动交互式菜单
+
+在任意 Debian / Ubuntu VPS 上直接执行即可启动中文交互面板：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh)
+```
+
+或者安装到本地方便随时输入 `vps-init` 调出菜单：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh -o /usr/local/bin/vps-init
+chmod +x /usr/local/bin/vps-init
+vps-init
+```
+
+---
 
 ## 菜单功能一览
 
