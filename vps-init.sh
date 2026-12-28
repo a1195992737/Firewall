@@ -7,11 +7,13 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.1.3"
+SCRIPT_VERSION="1.2.0"
 DEFAULT_REPO="a1195992737/Firewall"
 DEFAULT_BRANCH="main"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/${DEFAULT_REPO}/${DEFAULT_BRANCH}/vps-init.sh"
 UPDATE_URL="${DEFAULT_UPDATE_URL}"
+INSTALL_PATH="/usr/local/bin/vps-init"
+SHORTCUT_PATH="/usr/local/bin/fw"
 STATE_FILE="/etc/vps-stealth-init.conf"
 
 # Defaults
@@ -158,28 +160,12 @@ EOF
     chmod 600 "${STATE_FILE}"
 }
 
-self_update() {
-    ensure_packages curl
-    load_saved_state
-
-    echo ""
-    echo -e "${BOLD}>>> 检查并更新脚本（当前版本: v${SCRIPT_VERSION}）${NC}"
+fetch_latest_script() {
+    local dst="$1"
     local url="${UPDATE_URL:-${DEFAULT_UPDATE_URL}}"
-    echo -e "  更新源: ${CYAN}${url}${NC}"
+    local fetch_url="${url}?_t=$(date +%s)"
+    local latest_sha=""
 
-    local self_path=""
-    if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
-        self_path="$(readlink -f "$0")"
-    else
-        self_path="/usr/local/bin/vps-init"
-        warn "当前通过管道/进程替换运行，将把最新脚本安装至 ${self_path}（之后可直接输入 vps-init 启动）。"
-    fi
-
-    local tmp_file fetch_url latest_sha=""
-    tmp_file="$(mktemp /tmp/vps-init-update.XXXXXX)"
-    fetch_url="${url}?_t=$(date +%s)"
-
-    # Bypass raw.githubusercontent.com 5-min branch CDN cache via latest commit SHA
     if [[ "${url}" == "${DEFAULT_UPDATE_URL}" ]]; then
         latest_sha="$(curl -fsSL --connect-timeout 10 --max-time 15 \
             -H "Accept: application/vnd.github+json" \
@@ -191,45 +177,184 @@ self_update() {
         fi
     fi
 
+    if ! curl -fsSL --connect-timeout 15 --max-time 30 -H "Cache-Control: no-cache" "${fetch_url}" -o "${dst}"; then
+        return 1
+    fi
+    sed -i 's/\r$//' "${dst}"
+    if ! head -n 1 "${dst}" | grep -qE '^#!/usr/bin/env bash|^#!/bin/bash'; then
+        return 2
+    fi
+    if ! bash -n "${dst}"; then
+        return 3
+    fi
+    return 0
+}
+
+ensure_shortcut() {
+    # Ensure /usr/local/bin/vps-init and short alias /usr/local/bin/fw exist
+    if [[ ! -x "${INSTALL_PATH}" ]]; then
+        if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
+            local src_real
+            src_real="$(readlink -f "$0")"
+            if [[ "${src_real}" != "${INSTALL_PATH}" ]]; then
+                cp -f "${src_real}" "${INSTALL_PATH}"
+                chmod 755 "${INSTALL_PATH}"
+            fi
+        elif command -v curl >/dev/null 2>&1; then
+            local tmp_inst
+            tmp_inst="$(mktemp /tmp/vps-init-inst.XXXXXX)"
+            if fetch_latest_script "${tmp_inst}" >/dev/null 2>&1; then
+                chmod 755 "${tmp_inst}"
+                mv -f "${tmp_inst}" "${INSTALL_PATH}"
+            else
+                rm -f "${tmp_inst}"
+            fi
+        fi
+    fi
+
+    if [[ -x "${INSTALL_PATH}" && ! -L "${SHORTCUT_PATH}" && ! -e "${SHORTCUT_PATH}" ]]; then
+        ln -sf "${INSTALL_PATH}" "${SHORTCUT_PATH}"
+    fi
+}
+
+self_update() {
+    ensure_packages curl
+    load_saved_state
+
+    echo ""
+    echo -e "${BOLD}>>> 检查并更新脚本（当前版本: v${SCRIPT_VERSION}）${NC}"
+    local url="${UPDATE_URL:-${DEFAULT_UPDATE_URL}}"
+    echo -e "  更新源: ${CYAN}${url}${NC}"
+
+    local tmp_file
+    tmp_file="$(mktemp /tmp/vps-init-update.XXXXXX)"
     log "正在从 GitHub 下载最新脚本..."
-    if ! curl -fsSL --connect-timeout 15 --max-time 30 -H "Cache-Control: no-cache" "${fetch_url}" -o "${tmp_file}"; then
+    local rc=0
+    fetch_latest_script "${tmp_file}" || rc=$?
+    if [[ "${rc}" -eq 1 ]]; then
         rm -f "${tmp_file}"
         err "下载失败，请检查网络或确认 GitHub 地址正确。"
         return 1
-    fi
-
-    # Normalize CRLF just in case and verify shebang + bash syntax
-    sed -i 's/\r$//' "${tmp_file}"
-    if ! head -n 1 "${tmp_file}" | grep -qE '^#!/usr/bin/env bash|^#!/bin/bash'; then
+    elif [[ "${rc}" -eq 2 ]]; then
         rm -f "${tmp_file}"
         err "下载的内容不是有效的 Bash 脚本（可能地址 404 或返回了 HTML），已中止更新。"
         return 1
-    fi
-    if ! bash -n "${tmp_file}"; then
+    elif [[ "${rc}" -eq 3 ]]; then
         rm -f "${tmp_file}"
         err "新脚本语法校验未通过，已中止更新。"
         return 1
     fi
 
     local new_ver
-    new_ver="$(awk -F'"' '/^SCRIPT_VERSION=/{print $2; exit}' "${tmp_file}" 2>/dev/null || echo 'unknown')"
+    new_ver="$(awk -F'"' '/^SCRIPT_VERSION=/{v=$2} END{print (v?v:"unknown")}' "${tmp_file}" 2>/dev/null)"
 
-    if [[ -f "${self_path}" ]]; then
+    if [[ -f "${INSTALL_PATH}" ]]; then
         local old_sha new_sha
-        old_sha="$(sha256sum "${self_path}" | awk '{print $1}')"
+        old_sha="$(sha256sum "${INSTALL_PATH}" | awk '{print $1}')"
         new_sha="$(sha256sum "${tmp_file}" | awk '{print $1}')"
         if [[ "${old_sha}" == "${new_sha}" ]]; then
             rm -f "${tmp_file}"
+            ln -sf "${INSTALL_PATH}" "${SHORTCUT_PATH}"
             ok "当前已是最新版本 (v${SCRIPT_VERSION})，无需更新。"
             return 0
         fi
     fi
 
     chmod 755 "${tmp_file}"
-    mv -f "${tmp_file}" "${self_path}"
-    ok "更新成功: v${SCRIPT_VERSION} -> v${new_ver} (${self_path})，正在重新加载新版本..."
+    mv -f "${tmp_file}" "${INSTALL_PATH}"
+    ln -sf "${INSTALL_PATH}" "${SHORTCUT_PATH}"
+
+    if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
+        local self_real
+        self_real="$(readlink -f "$0")"
+        if [[ "${self_real}" != "${INSTALL_PATH}" ]]; then
+            cp -f "${INSTALL_PATH}" "${self_real}"
+            chmod 755 "${self_real}"
+        fi
+    fi
+
+    ok "更新成功: v${SCRIPT_VERSION} -> v${new_ver}，正在重新加载新版本..."
     sleep 1
-    exec "${self_path}"
+    exec "${INSTALL_PATH}"
+}
+
+uninstall_self() {
+    echo ""
+    echo -e "${BOLD}${RED}>>> 卸载本脚本 / 还原配置${NC}"
+    echo "  1. 仅卸载脚本与快捷命令（删除 fw / vps-init 与状态文件，保留防火墙、ZRAM、BBR 和 SSH 端口）"
+    echo "  2. 卸载脚本并关闭/清空 nftables 防火墙（放行所有端口，保留 ZRAM、BBR 和 SSH 端口）"
+    echo "  3. 彻底卸载并还原防火墙 + ZRAM + BBR 配置（SSH 端口保持不变以防断连）"
+    echo "  0. 返回主菜单"
+    echo ""
+    local ch="" confirm=""
+    tty_read ch "请选择 [0-3]: "
+    case "${ch}" in
+        0|"") return 0 ;;
+        1|2|3) ;;
+        *) warn "无效选项。"; return 0 ;;
+    esac
+
+    tty_read confirm "确认执行卸载选项 ${ch}? [y/N]: "
+    if [[ ! "${confirm}" =~ ^[Yy]$ ]]; then
+        warn "已取消卸载。"
+        return 0
+    fi
+
+    if [[ "${ch}" -eq 2 || "${ch}" -eq 3 ]]; then
+        log "正在停止并禁用 nftables，清空防火墙规则..."
+        systemctl stop nftables 2>/dev/null || true
+        systemctl disable nftables 2>/dev/null || true
+        if command -v nft >/dev/null 2>&1; then
+            nft flush ruleset 2>/dev/null || true
+        fi
+        cat <<'EOF' > /etc/nftables.conf
+#!/usr/sbin/nft -f
+
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter;
+    }
+    chain forward {
+        type filter hook forward priority filter;
+    }
+    chain output {
+        type filter hook output priority filter;
+    }
+}
+EOF
+        ok "nftables 已关闭并还原为空白默认配置。"
+    fi
+
+    if [[ "${ch}" -eq 3 ]]; then
+        log "正在移除 ZRAM 服务与 BBR 配置..."
+        systemctl stop zram-swap.service 2>/dev/null || true
+        systemctl disable zram-swap.service 2>/dev/null || true
+        rm -f /etc/systemd/system/zram-swap.service
+        systemctl daemon-reload
+        for d in /dev/zram*; do
+            if [[ -b "$d" ]]; then
+                swapoff "$d" 2>/dev/null || true
+                zramctl --reset "$d" 2>/dev/null || true
+            fi
+        done
+        rm -f /etc/modules-load.d/bbr.conf /etc/sysctl.d/99-bbr.conf
+        sysctl --system >/dev/null 2>&1 || true
+        ok "ZRAM 与 BBR 配置已移除（SSH 端口保持不变，原配置备份位于 /etc/ssh/sshd_config.bak.vps-init）。"
+    fi
+
+    log "正在删除脚本、快捷命令与状态文件..."
+    local self_real=""
+    if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
+        self_real="$(readlink -f "$0")"
+    fi
+    rm -f "${SHORTCUT_PATH}" "${INSTALL_PATH}" "${STATE_FILE}" /tmp/nftables.conf.bak.vps-init
+    if [[ -n "${self_real}" && -f "${self_real}" ]]; then
+        rm -f "${self_real}"
+    fi
+    ok "卸载完成，再见！"
+    exit 0
 }
 
 configure_bbr() {
@@ -631,6 +756,7 @@ show_dashboard() {
     echo -e "  防火墙    : ${nft_state}    已静默拦截: ${YELLOW}${drop_cnt}${NC}"
     echo -e "  固定白名单: ${ALLOW_IPS:-${DIM}(未设置)${NC}}"
     echo -e "  ASN 白名单: ${ALLOW_ASNS:-${DIM}(未设置)${NC}}  ${DIM}(端口: ${ASN_PORTS})${NC}"
+    echo -e "  快捷命令  : ${GREEN}fw${NC} / ${GREEN}vps-init${NC}"
     if [[ -n "${dirty_tables}" ]]; then
         echo -e "  ${YELLOW}⚠ 检测到外部脚本残留表: ${dirty_tables}(建议选 2 -> 4 清理)${NC}"
     fi
@@ -643,6 +769,7 @@ show_dashboard() {
     echo -e "  ${GREEN}6.${NC} 系统全量状态验收"
     echo -e "  ${GREEN}7.${NC} 重启 VPS"
     echo -e "  ${GREEN}8.${NC} 检查并更新脚本（从 GitHub 拉取最新版）"
+    echo -e "  ${YELLOW}9.${NC} 卸载本脚本 / 还原配置"
     echo -e "  ${RED}0.${NC} 退出"
     echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
 }
@@ -783,10 +910,11 @@ menu_firewall() {
 }
 
 run_interactive_menu() {
+    ensure_shortcut
     while true; do
         show_dashboard
         local choice=""
-        tty_read choice "请输入操作编号 [0-8]: "
+        tty_read choice "请输入操作编号 [0-9]: "
         case "${choice}" in
             1)
                 menu_quick_init
@@ -827,6 +955,10 @@ run_interactive_menu() {
                 ;;
             8)
                 self_update
+                pause_key
+                ;;
+            9)
+                uninstall_self
                 pause_key
                 ;;
             0)
