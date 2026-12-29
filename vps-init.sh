@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.2.1"
 DEFAULT_REPO="a1195992737/Firewall"
 DEFAULT_BRANCH="main"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/${DEFAULT_REPO}/${DEFAULT_BRANCH}/vps-init.sh"
@@ -102,6 +102,18 @@ current_ssh_ip() {
     if [[ -n "${SSH_CLIENT:-}" ]]; then
         awk '{print $1}' <<<"${SSH_CLIENT}"
     fi
+}
+
+normalize_csv() {
+    echo "$1" | sed 's/，/,/g; s/[[:space:]]\+/,/g; s/,\+/,/g; s/^,//; s/,$//' | awk -F',' '{
+        out=""
+        for (i=1; i<=NF; i++) {
+            if ($i != "" && !seen[$i]++) {
+                out = (out ? out "," : "") $i
+            }
+        }
+        print out
+    }'
 }
 
 load_saved_state() {
@@ -466,11 +478,12 @@ build_and_apply_nftables() {
 
     local cur_ip
     cur_ip="$(current_ssh_ip)"
-    local combined_ips="${ALLOW_IPS}"
+    local combined_ips
+    combined_ips="$(normalize_csv "${ALLOW_IPS}")"
     if [[ "${AUTO_ADD_CURRENT_IP}" -eq 1 && -n "${cur_ip}" ]]; then
         if [[ ",${combined_ips}," != *",${cur_ip},"* ]]; then
             warn "自动将当前 SSH 来源 IP (${cur_ip}) 加入白名单以防锁死。"
-            combined_ips="${combined_ips:+${combined_ips},}${cur_ip}"
+            combined_ips="$(normalize_csv "${combined_ips:+${combined_ips},}${cur_ip}")"
         fi
     fi
 
@@ -758,7 +771,7 @@ show_dashboard() {
     echo -e "  ASN 白名单: ${ALLOW_ASNS:-${DIM}(未设置)${NC}}  ${DIM}(端口: ${ASN_PORTS})${NC}"
     echo -e "  快捷命令  : ${GREEN}fw${NC} / ${GREEN}vps-init${NC}"
     if [[ -n "${dirty_tables}" ]]; then
-        echo -e "  ${YELLOW}⚠ 检测到外部脚本残留表: ${dirty_tables}(建议选 2 -> 4 清理)${NC}"
+        echo -e "  ${YELLOW}⚠ 检测到外部脚本残留表: ${dirty_tables}(建议选 2 -> 6 清理)${NC}"
     fi
     echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
     echo -e "  ${GREEN}1.${NC} 一键全新 VPS 初始化（改 SSH 端口 + ZRAM + BBR/FQ + 隐身防火墙）"
@@ -840,48 +853,114 @@ menu_firewall() {
         echo -e "  当前固定 IP : ${ALLOW_IPS:-未设置}"
         echo -e "  当前 ASN    : ${ALLOW_ASNS:-未设置}  (端口: ${ASN_PORTS})"
         echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
-        echo "  1. 设置 / 修改固定白名单 IP（全端口 + Ping）"
-        echo "  2. 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀）"
-        echo "  3. 清空 ASN 白名单（仅保留固定 IP）"
-        echo "  4. 一键清理第三方脚本脏表并重载防火墙（如 sing-box 脚本残留）"
-        echo "  5. 查看当前完整 nftables 规则与计数"
+        echo "  1. 追加固定白名单 IP（保留原有 IP，可无限追加，支持逗号/空格分隔）"
+        echo "  2. 删除指定固定白名单 IP"
+        echo "  3. 覆盖重设全部固定白名单 IP"
+        echo "  4. 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀）"
+        echo "  5. 清空 ASN 白名单（仅保留固定 IP）"
+        echo "  6. 一键清理第三方脚本脏表并重载防火墙（如 sing-box 脚本残留）"
+        echo "  7. 查看当前完整 nftables 规则与计数"
         echo "  0. 返回主菜单"
         echo ""
         local ch=""
-        tty_read ch "请选择 [0-5]: "
+        tty_read ch "请选择 [0-7]: "
         case "${ch}" in
             1)
+                local add_ips=""
+                tty_read add_ips "输入要追加的 IP / CIDR（多个用逗号或空格分隔）: "
+                add_ips="$(normalize_csv "${add_ips}")"
+                [[ -z "${add_ips}" ]] && { warn "未输入内容，已取消。"; continue; }
+                ALLOW_IPS="$(normalize_csv "${ALLOW_IPS:+${ALLOW_IPS},}${add_ips}")"
+                CONFIRM_ROLLBACK_SEC=0
+                build_and_apply_nftables
+                pause_key
+                ;;
+            2)
+                if [[ -z "${ALLOW_IPS}" ]]; then
+                    warn "当前没有固定白名单 IP。"
+                    pause_key
+                    continue
+                fi
+                local ip_arr=()
+                IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
+                echo ""
+                echo "当前固定白名单列表："
+                local idx=1
+                for item in "${ip_arr[@]}"; do
+                    echo "  ${idx}. ${item}"
+                    idx=$((idx + 1))
+                done
+                local del_in="" target_ip=""
+                tty_read del_in "输入要删除的编号或 IP（回车取消）: "
+                [[ -z "${del_in}" ]] && { warn "已取消。"; continue; }
+                if [[ "${del_in}" =~ ^[0-9]+$ ]] && (( del_in >= 1 && del_in <= ${#ip_arr[@]} )); then
+                    target_ip="${ip_arr[$((del_in - 1))]}"
+                else
+                    target_ip="${del_in}"
+                fi
+                local cur_ip
+                cur_ip="$(current_ssh_ip)"
+                if [[ -n "${cur_ip}" && "${target_ip}" == "${cur_ip}" ]]; then
+                    warn "不能删除当前正在使用的 SSH 来源 IP (${cur_ip})，否则会立刻断连锁死！"
+                    pause_key
+                    continue
+                fi
+                local kept=() found=0
+                for item in "${ip_arr[@]}"; do
+                    if [[ "${item}" == "${target_ip}" ]]; then
+                        found=1
+                    else
+                        kept+=("${item}")
+                    fi
+                done
+                if [[ "${found}" -eq 0 ]]; then
+                    warn "未在列表中找到: ${target_ip}"
+                    pause_key
+                    continue
+                fi
+                if [[ ${#kept[@]} -eq 0 ]]; then
+                    warn "至少需要保留 1 个白名单 IP，已取消删除。"
+                    pause_key
+                    continue
+                fi
+                ALLOW_IPS="$(IFS=','; echo "${kept[*]}")"
+                CONFIRM_ROLLBACK_SEC=0
+                build_and_apply_nftables
+                pause_key
+                ;;
+            3)
                 local cur_ip def_ips new_ips
                 cur_ip="$(current_ssh_ip)"
                 def_ips="${ALLOW_IPS:-${cur_ip}}"
-                tty_read new_ips "输入固定白名单 IP（逗号分隔）[当前: ${def_ips}]: "
+                tty_read new_ips "输入完整的新固定白名单 IP（覆盖原有，逗号分隔）[当前: ${def_ips}]: "
+                new_ips="$(normalize_csv "${new_ips}")"
                 [[ -z "${new_ips}" ]] && { warn "未修改。"; continue; }
                 ALLOW_IPS="${new_ips}"
                 CONFIRM_ROLLBACK_SEC=0
                 build_and_apply_nftables
                 pause_key
                 ;;
-            2)
+            4)
                 local new_asns new_ports
                 tty_read new_asns "输入 ASN 列表（逗号分隔，如 AS134972,AS41378）[当前: ${ALLOW_ASNS:-无}]: "
-                new_asns="${new_asns:-${ALLOW_ASNS}}"
+                new_asns="$(normalize_csv "${new_asns:-${ALLOW_ASNS}}")"
                 [[ -z "${new_asns}" ]] && { warn "ASN 为空，已取消。"; continue; }
                 tty_read new_ports "输入这些 ASN 允许访问的端口（如 35222 / 23666,35222 / all）[当前: ${ASN_PORTS}]: "
-                new_ports="${new_ports:-${ASN_PORTS}}"
+                new_ports="$(normalize_csv "${new_ports:-${ASN_PORTS}}")"
                 ALLOW_ASNS="${new_asns}"
                 ASN_PORTS="${new_ports}"
                 CONFIRM_ROLLBACK_SEC=0
                 build_and_apply_nftables
                 pause_key
                 ;;
-            3)
+            5)
                 ALLOW_ASNS=""
                 ASN_PORTS="all"
                 CONFIRM_ROLLBACK_SEC=0
                 build_and_apply_nftables
                 pause_key
                 ;;
-            4)
+            6)
                 if [[ -f /etc/nftables.conf ]]; then
                     nft -c -f /etc/nftables.conf
                     systemctl reload nftables
@@ -893,7 +972,7 @@ menu_firewall() {
                 fi
                 pause_key
                 ;;
-            5)
+            7)
                 nft list tables 2>/dev/null || true
                 echo ""
                 nft list ruleset 2>/dev/null || err "nftables 未安装或无规则。"
