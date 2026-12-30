@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.4.0"
 DEFAULT_REPO="a1195992737/Firewall"
 DEFAULT_BRANCH="main"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/${DEFAULT_REPO}/${DEFAULT_BRANCH}/vps-init.sh"
@@ -16,6 +16,7 @@ INSTALL_PATH="/usr/local/bin/vps-init"
 SHORTCUT_PATH="/usr/local/bin/fw"
 STATE_FILE="/etc/vps-stealth-init.conf"
 NOTES_FILE="/etc/vps-stealth-notes.tsv"
+PORTS_FILE="/etc/vps-stealth-ports.tsv"
 
 # Defaults
 SSH_PORT=""
@@ -144,6 +145,72 @@ del_ip_note() {
     set_ip_note "$1" ""
 }
 
+validate_port_spec() {
+    local spec
+    spec="$(normalize_csv "$1" | tr '[:upper:]' '[:lower:]')"
+    [[ -z "${spec}" || "${spec}" == "all" || "${spec}" == "*" ]] && return 0
+    local toks=()
+    IFS=',' read -ra toks <<<"${spec}"
+    for tok in "${toks[@]}"; do
+        local p="${tok}"
+        if [[ "${tok}" == tcp:* || "${tok}" == udp:* ]]; then
+            p="${tok#*:}"
+        fi
+        if ! [[ "${p}" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+            return 1
+        fi
+    done
+    return 0
+}
+
+port_spec_allows_tcp() {
+    local spec="$1"
+    local port="$2"
+    spec="$(normalize_csv "${spec}" | tr '[:upper:]' '[:lower:]')"
+    [[ -z "${spec}" || "${spec}" == "all" || "${spec}" == "*" ]] && return 0
+    local toks=()
+    IFS=',' read -ra toks <<<"${spec}"
+    for tok in "${toks[@]}"; do
+        if [[ "${tok}" == "${port}" || "${tok}" == "tcp:${port}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_ip_ports() {
+    local target="$1"
+    if [[ ! -f "${PORTS_FILE}" ]]; then
+        echo "all"
+        return 0
+    fi
+    local val
+    val="$(awk -F'\t' -v ip="${target}" '$1 == ip { v=$2 } END { if (v != "") print v }' "${PORTS_FILE}")"
+    echo "${val:-all}"
+}
+
+set_ip_ports() {
+    local target="$1"
+    local raw_spec="$2"
+    local clean_spec
+    clean_spec="$(normalize_csv "${raw_spec}" | tr '[:upper:]' '[:lower:]')"
+    [[ -z "${clean_spec}" || "${clean_spec}" == "*" ]] && clean_spec="all"
+    local tmp_ports
+    tmp_ports="$(mktemp /tmp/vps-ports.XXXXXX)"
+    if [[ -f "${PORTS_FILE}" ]]; then
+        awk -F'\t' -v ip="${target}" '$1 != ip { print }' "${PORTS_FILE}" > "${tmp_ports}"
+    fi
+    if [[ "${clean_spec}" != "all" ]]; then
+        printf '%s\t%s\n' "${target}" "${clean_spec}" >> "${tmp_ports}"
+    fi
+    mv -f "${tmp_ports}" "${PORTS_FILE}"
+    chmod 600 "${PORTS_FILE}"
+}
+
+del_ip_ports() {
+    set_ip_ports "$1" "all"
+}
+
 print_whitelist_table() {
     local title="${1:-固定白名单}"
     if [[ -z "${ALLOW_IPS}" ]]; then
@@ -157,14 +224,20 @@ print_whitelist_table() {
     echo -e "  ${title} (共 ${BOLD}${#ip_arr[@]}${NC} 条):"
     local idx=1
     for item in "${ip_arr[@]}"; do
-        local note tag=""
+        local note pspec ptag tag=""
         note="$(get_ip_note "${item}")"
+        pspec="$(get_ip_ports "${item}")"
+        if [[ "${pspec}" == "all" ]]; then
+            ptag="${DIM}[全端口]${NC}"
+        else
+            ptag="${YELLOW}[端口: ${pspec}]${NC}"
+        fi
         [[ -n "${cur_ip}" && "${item}" == "${cur_ip}" ]] && tag=" ${GREEN}[当前SSH]${NC}"
         printf "    %b%2d.%b %-20s" "${GREEN}" "${idx}" "${NC}" "${item}"
         if [[ -n "${note}" ]]; then
-            echo -e "${tag}  ${CYAN}# ${note}${NC}"
+            echo -e " ${ptag}${tag}  ${CYAN}# ${note}${NC}"
         else
-            echo -e "${tag}"
+            echo -e " ${ptag}${tag}"
         fi
         idx=$((idx + 1))
     done
@@ -415,7 +488,7 @@ EOF
     if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
         self_real="$(readlink -f "$0")"
     fi
-    rm -f "${SHORTCUT_PATH}" "${INSTALL_PATH}" "${STATE_FILE}" "${NOTES_FILE}" /tmp/nftables.conf.bak.vps-init
+    rm -f "${SHORTCUT_PATH}" "${INSTALL_PATH}" "${STATE_FILE}" "${NOTES_FILE}" "${PORTS_FILE}" /tmp/nftables.conf.bak.vps-init
     if [[ -n "${self_real}" && -f "${self_real}" ]]; then
         rm -f "${self_real}"
     fi
@@ -552,6 +625,7 @@ build_and_apply_nftables() {
     ALLOW_IPS_ENV="${ALLOW_IPS}" \
     ALLOW_ASNS_ENV="${ALLOW_ASNS}" \
     ASN_PORTS_ENV="${ASN_PORTS}" \
+    PORTS_FILE_ENV="${PORTS_FILE}" \
     python3 - <<'PYEOF'
 import datetime
 import ipaddress
@@ -563,17 +637,47 @@ import urllib.request
 allow_ips_raw = [x.strip() for x in os.environ["ALLOW_IPS_ENV"].split(",") if x.strip()]
 allow_asns_raw = [x.strip().upper() for x in os.environ["ALLOW_ASNS_ENV"].split(",") if x.strip()]
 asn_ports_raw = os.environ["ASN_PORTS_ENV"].strip().lower()
+ports_file = os.environ.get("PORTS_FILE_ENV", "")
 
-wl_v4, wl_v6 = [], []
+ip_ports_map = {}
+if ports_file and os.path.isfile(ports_file):
+    with open(ports_file, "r", encoding="utf-8") as pf:
+        for line in pf:
+            line = line.rstrip("\r\n")
+            if "\t" in line:
+                k, v = line.split("\t", 1)
+                ip_ports_map[k.strip()] = v.strip().lower()
+
+def canonical_port_spec(spec):
+    spec = (spec or "").strip().lower()
+    if spec in ("", "all", "*"):
+        return "all"
+    tcp_p, udp_p = set(), set()
+    for tok in [t.strip() for t in spec.split(",") if t.strip()]:
+        if tok.startswith("tcp:"):
+            tcp_p.add(int(tok[4:]))
+        elif tok.startswith("udp:"):
+            udp_p.add(int(tok[4:]))
+        else:
+            tcp_p.add(int(tok))
+    parts = [f"tcp:{p}" for p in sorted(tcp_p)] + [f"udp:{p}" for p in sorted(udp_p)]
+    return ",".join(parts) if parts else "all"
+
+wl_all_v4, wl_all_v6 = [], []
+wl_scoped = {}
 for item in allow_ips_raw:
     net = ipaddress.ip_network(item, strict=False)
-    if net.version == 4:
-        wl_v4.append(net)
+    spec = canonical_port_spec(ip_ports_map.get(item, "all"))
+    if spec == "all":
+        if net.version == 4:
+            wl_all_v4.append(net)
+        else:
+            wl_all_v6.append(net)
     else:
-        wl_v6.append(net)
+        wl_scoped.setdefault((net.version, spec), []).append(net)
 
-wl_v4 = [str(n) if n.prefixlen < 32 else str(n.network_address) for n in ipaddress.collapse_addresses(wl_v4)]
-wl_v6 = [str(n) if n.prefixlen < 128 else str(n.network_address) for n in ipaddress.collapse_addresses(wl_v6)]
+wl_v4 = [str(n) if n.prefixlen < 32 else str(n.network_address) for n in ipaddress.collapse_addresses(wl_all_v4)]
+wl_v6 = [str(n) if n.prefixlen < 128 else str(n.network_address) for n in ipaddress.collapse_addresses(wl_all_v6)]
 
 def fetch_asn_prefixes(asn):
     if not re.match(r"^AS[0-9]+$", asn):
@@ -644,6 +748,17 @@ if wl_v4:
 if wl_v6:
     sets_blocks.append(fmt_set("whitelist_v6", "ipv6_addr", wl_v6, "Fixed IPv6 whitelist (all ports + Ping)"))
     input_rules.append("        ip6 saddr @whitelist_v6 counter accept")
+
+scoped_idx = 1
+for (ver, spec), nets in sorted(wl_scoped.items()):
+    col = [str(n) if n.prefixlen < (32 if ver == 4 else 128) else str(n.network_address) for n in ipaddress.collapse_addresses(nets)]
+    sname = f"wl_p{scoped_idx}_v{ver}"
+    atype = "ipv4_addr" if ver == 4 else "ipv6_addr"
+    proto_kw = "ip" if ver == 4 else "ip6"
+    sets_blocks.append(fmt_set(sname, atype, col, f"Fixed IPv{ver} whitelist (ports: {spec})"))
+    for pm in build_port_matchers(spec):
+        input_rules.append(f"        {proto_kw} saddr @{sname} {pm}counter accept")
+    scoped_idx += 1
 
 port_matchers = build_port_matchers(asn_ports_raw)
 for raw_asn in allow_asns_raw:
@@ -825,7 +940,7 @@ show_dashboard() {
     echo -e "  快捷命令  : ${GREEN}fw${NC} / ${GREEN}vps-init${NC}"
     print_whitelist_table "固定白名单"
     if [[ -n "${dirty_tables}" ]]; then
-        echo -e "  ${YELLOW}⚠ 检测到外部脚本残留表: ${dirty_tables}(建议选 2 -> 7 清理)${NC}"
+        echo -e "  ${YELLOW}⚠ 检测到外部脚本残留表: ${dirty_tables}(建议选 2 -> 8 清理)${NC}"
     fi
     echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
     echo -e "  ${GREEN}1.${NC} 一键全新 VPS 初始化（改 SSH 端口 + ZRAM + BBR/FQ + 隐身防火墙）"
@@ -907,37 +1022,53 @@ menu_firewall() {
         print_whitelist_table "当前固定 IP"
         echo -e "  当前 ASN  : ${ALLOW_ASNS:-${DIM}(未设置)${NC}}  ${DIM}(端口: ${ASN_PORTS})${NC}"
         echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
-        echo "  1. 追加固定白名单 IP（保留原有，可顺手填备注）"
+        echo "  1. 追加固定白名单 IP（保留原有，可指定放行端口与备注）"
         echo "  2. 删除指定固定白名单 IP（按编号或 IP）"
-        echo "  3. 修改 / 添加白名单 IP 备注"
-        echo "  4. 覆盖重设全部固定白名单 IP"
-        echo "  5. 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀）"
-        echo "  6. 清空 ASN 白名单（仅保留固定 IP）"
-        echo "  7. 一键清理第三方脚本脏表并重载防火墙（如 sing-box 脚本残留）"
-        echo "  8. 查看当前完整 nftables 规则与计数"
+        echo "  3. 修改指定白名单 IP 的放行端口（全端口 / 指定端口）"
+        echo "  4. 修改 / 添加白名单 IP 备注"
+        echo "  5. 覆盖重设全部固定白名单 IP"
+        echo "  6. 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀）"
+        echo "  7. 清空 ASN 白名单（仅保留固定 IP）"
+        echo "  8. 一键清理第三方脚本脏表并重载防火墙（如 sing-box 脚本残留）"
+        echo "  9. 查看当前完整 nftables 规则与计数"
         echo "  0. 返回主菜单"
         echo ""
         local ch=""
-        tty_read ch "请选择 [0-8]: "
+        tty_read ch "请选择 [0-9]: "
         case "${ch}" in
             1)
-                local add_ips="" add_note=""
+                local add_ips="" add_ports="" add_note=""
                 tty_read add_ips "输入要追加的 IP / CIDR（多个用逗号或空格分隔）: "
                 add_ips="$(normalize_csv "${add_ips}")"
                 [[ -z "${add_ips}" ]] && { warn "未输入内容，已取消。"; continue; }
+                tty_read add_ports "输入允许访问的端口（如 35222 / 23666,35222 / tcp:35222,udp:443）[默认 all 全端口]: "
+                add_ports="$(normalize_csv "${add_ports:-all}" | tr '[:upper:]' '[:lower:]')"
+                if ! validate_port_spec "${add_ports}"; then
+                    err "端口格式无效: ${add_ports}（示例: all、35222、23666,35222、tcp:35222,udp:443）"
+                    pause_key
+                    continue
+                fi
                 tty_read add_note "输入备注（直接回车跳过，多个 IP 将共用该备注）: "
+                local new_arr=() cur_ip cur_ssh_port
+                cur_ip="$(current_ssh_ip)"
+                cur_ssh_port="$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print (p?p:"22")}')"
+                IFS=',' read -ra new_arr <<<"${add_ips}"
+                for nip in "${new_arr[@]}"; do
+                    if [[ -n "${cur_ip}" && "${nip}" == "${cur_ip}" ]]; then
+                        if ! port_spec_allows_tcp "${add_ports}" "${cur_ssh_port}"; then
+                            err "拒绝操作：${nip} 是你当前 SSH 来源 IP，端口范围 (${add_ports}) 未包含当前 SSH 端口 ${cur_ssh_port}！"
+                            pause_key
+                            continue 2
+                        fi
+                    fi
+                done
+                for nip in "${new_arr[@]}"; do
+                    set_ip_ports "${nip}" "${add_ports}"
+                    [[ -n "${add_note}" ]] && set_ip_note "${nip}" "${add_note}"
+                done
                 ALLOW_IPS="$(normalize_csv "${ALLOW_IPS:+${ALLOW_IPS},}${add_ips}")"
                 CONFIRM_ROLLBACK_SEC=0
-                if build_and_apply_nftables; then
-                    if [[ -n "${add_note}" ]]; then
-                        local new_arr=()
-                        IFS=',' read -ra new_arr <<<"${add_ips}"
-                        for nip in "${new_arr[@]}"; do
-                            set_ip_note "${nip}" "${add_note}"
-                        done
-                        ok "已保存备注: ${add_note}"
-                    fi
-                fi
+                build_and_apply_nftables
                 pause_key
                 ;;
             2)
@@ -985,11 +1116,61 @@ menu_firewall() {
                 CONFIRM_ROLLBACK_SEC=0
                 if build_and_apply_nftables; then
                     del_ip_note "${target_ip}"
+                    del_ip_ports "${target_ip}"
                     ok "已删除白名单 IP: ${target_ip}"
                 fi
                 pause_key
                 ;;
             3)
+                if [[ -z "${ALLOW_IPS}" ]]; then
+                    warn "当前没有固定白名单 IP。"
+                    pause_key
+                    continue
+                fi
+                local ip_arr=()
+                IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
+                local sel="" target_ip="" cur_ports="" new_ports=""
+                tty_read sel "输入上方列表中要改端口的编号或 IP（回车取消）: "
+                [[ -z "${sel}" ]] && { warn "已取消。"; continue; }
+                if [[ "${sel}" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#ip_arr[@]} )); then
+                    target_ip="${ip_arr[$((sel - 1))]}"
+                else
+                    local found=0
+                    for item in "${ip_arr[@]}"; do
+                        [[ "${item}" == "${sel}" ]] && { target_ip="${item}"; found=1; break; }
+                    done
+                    if [[ "${found}" -eq 0 ]]; then
+                        warn "未在白名单中找到: ${sel}"
+                        pause_key
+                        continue
+                    fi
+                fi
+                cur_ports="$(get_ip_ports "${target_ip}")"
+                echo -e "  目标 IP : ${BOLD}${target_ip}${NC}  当前放行端口: ${YELLOW}${cur_ports}${NC}"
+                tty_read new_ports "输入新放行端口（all / 35222 / 23666,35222 / tcp:35222,udp:443，回车取消）: "
+                [[ -z "${new_ports}" ]] && { warn "已取消。"; continue; }
+                new_ports="$(normalize_csv "${new_ports}" | tr '[:upper:]' '[:lower:]')"
+                if ! validate_port_spec "${new_ports}"; then
+                    err "端口格式无效: ${new_ports}"
+                    pause_key
+                    continue
+                fi
+                local cur_ip cur_ssh_port
+                cur_ip="$(current_ssh_ip)"
+                cur_ssh_port="$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print (p?p:"22")}')"
+                if [[ -n "${cur_ip}" && "${target_ip}" == "${cur_ip}" ]]; then
+                    if ! port_spec_allows_tcp "${new_ports}" "${cur_ssh_port}"; then
+                        err "拒绝修改：${target_ip} 是你当前 SSH 来源 IP，新端口范围 (${new_ports}) 未包含当前 SSH 端口 ${cur_ssh_port}，修改会立刻锁死！"
+                        pause_key
+                        continue
+                    fi
+                fi
+                set_ip_ports "${target_ip}" "${new_ports}"
+                CONFIRM_ROLLBACK_SEC=0
+                build_and_apply_nftables
+                pause_key
+                ;;
+            4)
                 if [[ -z "${ALLOW_IPS}" ]]; then
                     warn "当前没有固定白名单 IP。"
                     pause_key
@@ -1025,7 +1206,7 @@ menu_firewall() {
                 fi
                 pause_key
                 ;;
-            4)
+            5)
                 local cur_ip def_ips new_ips
                 cur_ip="$(current_ssh_ip)"
                 def_ips="${ALLOW_IPS:-${cur_ip}}"
@@ -1037,27 +1218,32 @@ menu_firewall() {
                 build_and_apply_nftables
                 pause_key
                 ;;
-            5)
+            6)
                 local new_asns new_ports
                 tty_read new_asns "输入 ASN 列表（逗号分隔，如 AS134972,AS41378）[当前: ${ALLOW_ASNS:-无}]: "
                 new_asns="$(normalize_csv "${new_asns:-${ALLOW_ASNS}}")"
                 [[ -z "${new_asns}" ]] && { warn "ASN 为空，已取消。"; continue; }
                 tty_read new_ports "输入这些 ASN 允许访问的端口（如 35222 / 23666,35222 / all）[当前: ${ASN_PORTS}]: "
                 new_ports="$(normalize_csv "${new_ports:-${ASN_PORTS}}")"
+                if ! validate_port_spec "${new_ports}"; then
+                    err "端口格式无效: ${new_ports}"
+                    pause_key
+                    continue
+                fi
                 ALLOW_ASNS="${new_asns}"
                 ASN_PORTS="${new_ports}"
                 CONFIRM_ROLLBACK_SEC=0
                 build_and_apply_nftables
                 pause_key
                 ;;
-            6)
+            7)
                 ALLOW_ASNS=""
                 ASN_PORTS="all"
                 CONFIRM_ROLLBACK_SEC=0
                 build_and_apply_nftables
                 pause_key
                 ;;
-            7)
+            8)
                 if [[ -f /etc/nftables.conf ]]; then
                     nft -c -f /etc/nftables.conf
                     systemctl reload nftables
@@ -1069,7 +1255,7 @@ menu_firewall() {
                 fi
                 pause_key
                 ;;
-            8)
+            9)
                 nft list tables 2>/dev/null || true
                 echo ""
                 nft list ruleset 2>/dev/null || err "nftables 未安装或无规则。"
