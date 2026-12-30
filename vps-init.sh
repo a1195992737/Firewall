@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.4.0"
+SCRIPT_VERSION="1.4.2"
 DEFAULT_REPO="a1195992737/Firewall"
 DEFAULT_BRANCH="main"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/${DEFAULT_REPO}/${DEFAULT_BRANCH}/vps-init.sh"
@@ -209,6 +209,136 @@ set_ip_ports() {
 
 del_ip_ports() {
     set_ip_ports "$1" "all"
+}
+
+merge_port_spec() {
+    # Usage: merge_port_spec "<current_spec>" "<expr>"
+    # expr supports: +41253,udp:443 (append) | -35222 (remove) | 35222,41253 (overwrite) | all
+    CUR_SPEC_ENV="$1" EXPR_ENV="$2" python3 - <<'PYEOF'
+import os, sys
+
+cur_raw = (os.environ.get("CUR_SPEC_ENV") or "all").strip().lower()
+expr_raw = (os.environ.get("EXPR_ENV") or "").strip().lower()
+expr_raw = expr_raw.replace("，", ",")
+
+mode = "set"
+if expr_raw.startswith("+"):
+    mode = "add"
+    expr_raw = expr_raw[1:].strip()
+elif expr_raw.startswith("-"):
+    mode = "del"
+    expr_raw = expr_raw[1:].strip()
+
+def parse_ports(s):
+    s = (s or "").strip().lower()
+    if s in ("", "all", "*"):
+        return None
+    tcp, udp = set(), set()
+    for tok in [t.strip() for t in s.replace(" ", ",").split(",") if t.strip()]:
+        if tok.startswith("tcp:"):
+            p = int(tok[4:])
+            if not (1 <= p <= 65535):
+                raise ValueError(tok)
+            tcp.add(p)
+        elif tok.startswith("udp:"):
+            p = int(tok[4:])
+            if not (1 <= p <= 65535):
+                raise ValueError(tok)
+            udp.add(p)
+        else:
+            p = int(tok)
+            if not (1 <= p <= 65535):
+                raise ValueError(tok)
+            tcp.add(p)
+    return (tcp, udp)
+
+def fmt_ports(pair):
+    if pair is None:
+        return "all"
+    tcp, udp = pair
+    parts = [str(p) for p in sorted(tcp)] + [f"udp:{p}" for p in sorted(udp)]
+    return ",".join(parts)
+
+try:
+    cur = parse_ports(cur_raw)
+    delta = parse_ports(expr_raw)
+except Exception:
+    sys.exit(2)
+
+if mode == "set":
+    print(fmt_ports(delta))
+elif mode == "add":
+    if cur is None or delta is None:
+        print("all")
+    else:
+        print(fmt_ports((cur[0] | delta[0], cur[1] | delta[1])))
+elif mode == "del":
+    if cur is None:
+        sys.exit(3)
+    if delta is None:
+        sys.exit(4)
+    res = (cur[0] - delta[0], cur[1] - delta[1])
+    if not res[0] and not res[1]:
+        sys.exit(4)
+    print(fmt_ports(res))
+PYEOF
+}
+
+resolve_ip_selection() {
+    local raw="$1"
+    shift
+    local arr=("$@")
+    local count=${#arr[@]}
+    local norm
+    norm="$(normalize_csv "${raw}")"
+    [[ -z "${norm}" ]] && return 0
+
+    local norm_lower
+    norm_lower="$(printf '%s' "${norm}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${norm_lower}" == "all" || "${norm_lower}" == "*" ]]; then
+        printf '%s\n' "${arr[@]}"
+        return 0
+    fi
+
+    local toks=() picked=()
+    IFS=',' read -ra toks <<<"${norm}"
+    local tok i a b found item
+    for tok in "${toks[@]}"; do
+        if [[ "${tok}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            a="${BASH_REMATCH[1]}"
+            b="${BASH_REMATCH[2]}"
+            if (( a > b )); then
+                local tmp="${a}"; a="${b}"; b="${tmp}"
+            fi
+            for (( i = a; i <= b; i++ )); do
+                if (( i >= 1 && i <= count )); then
+                    picked+=("${arr[$((i - 1))]}")
+                fi
+            done
+        elif [[ "${tok}" =~ ^[0-9]+$ ]]; then
+            if (( tok >= 1 && tok <= count )); then
+                picked+=("${arr[$((tok - 1))]}")
+            else
+                warn "编号超出范围: ${tok}（已忽略）" >&2
+            fi
+        else
+            found=0
+            for item in "${arr[@]}"; do
+                if [[ "${item}" == "${tok}" ]]; then
+                    picked+=("${item}")
+                    found=1
+                    break
+                fi
+            done
+            if [[ "${found}" -eq 0 ]]; then
+                warn "未在列表中找到: ${tok}（已忽略）" >&2
+            fi
+        fi
+    done
+
+    if [[ ${#picked[@]} -gt 0 ]]; then
+        printf '%s\n' "${picked[@]}" | awk '!seen[$0]++'
+    fi
 }
 
 print_whitelist_table() {
@@ -1023,9 +1153,9 @@ menu_firewall() {
         echo -e "  当前 ASN  : ${ALLOW_ASNS:-${DIM}(未设置)${NC}}  ${DIM}(端口: ${ASN_PORTS})${NC}"
         echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
         echo "  1. 追加固定白名单 IP（保留原有，可指定放行端口与备注）"
-        echo "  2. 删除指定固定白名单 IP（按编号或 IP）"
-        echo "  3. 修改指定白名单 IP 的放行端口（全端口 / 指定端口）"
-        echo "  4. 修改 / 添加白名单 IP 备注"
+        echo "  2. 删除固定白名单 IP（支持单个或批量，如 4,5,6 / 4-6）"
+        echo "  3. 修改白名单 IP 的放行端口（支持单个或批量，如 4,5,6 / 4-6 / all）"
+        echo "  4. 修改 / 添加白名单 IP 备注（支持单个或批量，如 4,5 / 4-6 / all）"
         echo "  5. 覆盖重设全部固定白名单 IP"
         echo "  6. 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀）"
         echo "  7. 清空 ASN 白名单（仅保留固定 IP）"
@@ -1063,7 +1193,14 @@ menu_firewall() {
                     fi
                 done
                 for nip in "${new_arr[@]}"; do
-                    set_ip_ports "${nip}" "${add_ports}"
+                    if [[ ",${ALLOW_IPS}," == *",${nip},"* ]]; then
+                        local existing_p merged_p
+                        existing_p="$(get_ip_ports "${nip}")"
+                        merged_p="$(merge_port_spec "${existing_p}" "+${add_ports}")"
+                        set_ip_ports "${nip}" "${merged_p}"
+                    else
+                        set_ip_ports "${nip}" "${add_ports}"
+                    fi
                     [[ -n "${add_note}" ]] && set_ip_note "${nip}" "${add_note}"
                 done
                 ALLOW_IPS="$(normalize_csv "${ALLOW_IPS:+${ALLOW_IPS},}${add_ips}")"
@@ -1077,36 +1214,40 @@ menu_firewall() {
                     pause_key
                     continue
                 fi
-                local ip_arr=()
+                local ip_arr=() targets=()
                 IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
-                local del_in="" target_ip=""
-                tty_read del_in "输入上方列表中要删除的编号或 IP（回车取消）: "
+                local del_in=""
+                tty_read del_in "输入要删除的编号或 IP（支持批量如 4,5,6 或 4-6，回车取消）: "
                 [[ -z "${del_in}" ]] && { warn "已取消。"; continue; }
-                if [[ "${del_in}" =~ ^[0-9]+$ ]] && (( del_in >= 1 && del_in <= ${#ip_arr[@]} )); then
-                    target_ip="${ip_arr[$((del_in - 1))]}"
-                else
-                    target_ip="${del_in}"
+                mapfile -t targets < <(resolve_ip_selection "${del_in}" "${ip_arr[@]}")
+                if [[ ${#targets[@]} -eq 0 ]]; then
+                    warn "未匹配到任何有效条目。"
+                    pause_key
+                    continue
                 fi
                 local cur_ip
                 cur_ip="$(current_ssh_ip)"
-                if [[ -n "${cur_ip}" && "${target_ip}" == "${cur_ip}" ]]; then
-                    warn "不能删除当前正在使用的 SSH 来源 IP (${cur_ip})，否则会立刻断连锁死！"
-                    pause_key
-                    continue
-                fi
-                local kept=() found=0
-                for item in "${ip_arr[@]}"; do
-                    if [[ "${item}" == "${target_ip}" ]]; then
-                        found=1
+                local to_delete=() t
+                for t in "${targets[@]}"; do
+                    if [[ -n "${cur_ip}" && "${t}" == "${cur_ip}" ]]; then
+                        warn "已自动跳过当前 SSH 来源 IP (${cur_ip})，防止断连锁死！"
                     else
-                        kept+=("${item}")
+                        to_delete+=("${t}")
                     fi
                 done
-                if [[ "${found}" -eq 0 ]]; then
-                    warn "未在列表中找到: ${target_ip}"
+                if [[ ${#to_delete[@]} -eq 0 ]]; then
+                    warn "没有可删除的条目。"
                     pause_key
                     continue
                 fi
+                local kept=() item is_del
+                for item in "${ip_arr[@]}"; do
+                    is_del=0
+                    for t in "${to_delete[@]}"; do
+                        [[ "${item}" == "${t}" ]] && { is_del=1; break; }
+                    done
+                    [[ "${is_del}" -eq 0 ]] && kept+=("${item}")
+                done
                 if [[ ${#kept[@]} -eq 0 ]]; then
                     warn "至少需要保留 1 个白名单 IP，已取消删除。"
                     pause_key
@@ -1115,9 +1256,11 @@ menu_firewall() {
                 ALLOW_IPS="$(IFS=','; echo "${kept[*]}")"
                 CONFIRM_ROLLBACK_SEC=0
                 if build_and_apply_nftables; then
-                    del_ip_note "${target_ip}"
-                    del_ip_ports "${target_ip}"
-                    ok "已删除白名单 IP: ${target_ip}"
+                    for t in "${to_delete[@]}"; do
+                        del_ip_note "${t}"
+                        del_ip_ports "${t}"
+                    done
+                    ok "已删除 ${#to_delete[@]} 条白名单 IP: ${to_delete[*]}"
                 fi
                 pause_key
                 ;;
@@ -1127,47 +1270,66 @@ menu_firewall() {
                     pause_key
                     continue
                 fi
-                local ip_arr=()
+                local ip_arr=() targets=()
                 IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
-                local sel="" target_ip="" cur_ports="" new_ports=""
-                tty_read sel "输入上方列表中要改端口的编号或 IP（回车取消）: "
+                local sel="" new_ports=""
+                tty_read sel "输入要改端口的编号或 IP（支持批量如 4,5,6 / 4-6 / all，回车取消）: "
                 [[ -z "${sel}" ]] && { warn "已取消。"; continue; }
-                if [[ "${sel}" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#ip_arr[@]} )); then
-                    target_ip="${ip_arr[$((sel - 1))]}"
-                else
-                    local found=0
-                    for item in "${ip_arr[@]}"; do
-                        [[ "${item}" == "${sel}" ]] && { target_ip="${item}"; found=1; break; }
-                    done
-                    if [[ "${found}" -eq 0 ]]; then
-                        warn "未在白名单中找到: ${sel}"
-                        pause_key
-                        continue
-                    fi
+                mapfile -t targets < <(resolve_ip_selection "${sel}" "${ip_arr[@]}")
+                if [[ ${#targets[@]} -eq 0 ]]; then
+                    warn "未匹配到任何有效条目。"
+                    pause_key
+                    continue
                 fi
-                cur_ports="$(get_ip_ports "${target_ip}")"
-                echo -e "  目标 IP : ${BOLD}${target_ip}${NC}  当前放行端口: ${YELLOW}${cur_ports}${NC}"
-                tty_read new_ports "输入新放行端口（all / 35222 / 23666,35222 / tcp:35222,udp:443，回车取消）: "
+                echo -e "  已选中 ${BOLD}${#targets[@]}${NC} 条: ${CYAN}${targets[*]}${NC}"
+                echo -e "  ${DIM}格式: +41253 追加保留原端口 | -35222 移除端口 | 35222,41253 覆盖 | all 全端口${NC}"
+                tty_read new_ports "输入端口操作（回车取消）: "
                 [[ -z "${new_ports}" ]] && { warn "已取消。"; continue; }
-                new_ports="$(normalize_csv "${new_ports}" | tr '[:upper:]' '[:lower:]')"
-                if ! validate_port_spec "${new_ports}"; then
+                local prefix="" raw_check="${new_ports}"
+                if [[ "${new_ports}" == +* || "${new_ports}" == -* ]]; then
+                    prefix="${new_ports:0:1}"
+                    raw_check="${new_ports:1}"
+                fi
+                raw_check="$(normalize_csv "${raw_check}" | tr '[:upper:]' '[:lower:]')"
+                if [[ -z "${raw_check}" ]] || ! validate_port_spec "${raw_check}"; then
                     err "端口格式无效: ${new_ports}"
                     pause_key
                     continue
                 fi
-                local cur_ip cur_ssh_port
+                local expr="${prefix}${raw_check}"
+                local cur_ip cur_ssh_port applied=() t cur_p merged_p mrc
                 cur_ip="$(current_ssh_ip)"
                 cur_ssh_port="$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print (p?p:"22")}')"
-                if [[ -n "${cur_ip}" && "${target_ip}" == "${cur_ip}" ]]; then
-                    if ! port_spec_allows_tcp "${new_ports}" "${cur_ssh_port}"; then
-                        err "拒绝修改：${target_ip} 是你当前 SSH 来源 IP，新端口范围 (${new_ports}) 未包含当前 SSH 端口 ${cur_ssh_port}，修改会立刻锁死！"
-                        pause_key
+                for t in "${targets[@]}"; do
+                    cur_p="$(get_ip_ports "${t}")"
+                    mrc=0
+                    merged_p="$(merge_port_spec "${cur_p}" "${expr}")" || mrc=$?
+                    if [[ "${mrc}" -eq 3 ]]; then
+                        warn "已跳过 ${t}：当前为 [全端口]，不支持直接 -移除单个端口（请直接输入要保留的端口列表）。"
+                        continue
+                    elif [[ "${mrc}" -eq 4 ]]; then
+                        warn "已跳过 ${t}：移除后剩余端口为空（如需删除该 IP 请选 2）。"
+                        continue
+                    elif [[ "${mrc}" -ne 0 ]]; then
+                        err "端口解析失败: ${new_ports}"
                         continue
                     fi
+                    if [[ -n "${cur_ip}" && "${t}" == "${cur_ip}" ]] && ! port_spec_allows_tcp "${merged_p}" "${cur_ssh_port}"; then
+                        warn "已自动跳过当前 SSH 来源 IP (${t})：变更后端口 (${merged_p}) 未包含当前 SSH 端口 ${cur_ssh_port}！"
+                        continue
+                    fi
+                    set_ip_ports "${t}" "${merged_p}"
+                    applied+=("${t}(${merged_p})")
+                done
+                if [[ ${#applied[@]} -eq 0 ]]; then
+                    warn "未修改任何条目。"
+                    pause_key
+                    continue
                 fi
-                set_ip_ports "${target_ip}" "${new_ports}"
                 CONFIRM_ROLLBACK_SEC=0
-                build_and_apply_nftables
+                if build_and_apply_nftables; then
+                    ok "已批量更新 ${#applied[@]} 条 IP 端口: ${applied[*]}"
+                fi
                 pause_key
                 ;;
             4)
@@ -1176,33 +1338,30 @@ menu_firewall() {
                     pause_key
                     continue
                 fi
-                local ip_arr=()
+                local ip_arr=() targets=()
                 IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
-                local sel="" target_ip="" cur_note="" new_note=""
-                tty_read sel "输入上方列表中要备注的编号或 IP（回车取消）: "
+                local sel="" new_note=""
+                tty_read sel "输入要备注的编号或 IP（支持批量如 4,5 / 4-6 / all，回车取消）: "
                 [[ -z "${sel}" ]] && { warn "已取消。"; continue; }
-                if [[ "${sel}" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#ip_arr[@]} )); then
-                    target_ip="${ip_arr[$((sel - 1))]}"
-                else
-                    local found=0
-                    for item in "${ip_arr[@]}"; do
-                        [[ "${item}" == "${sel}" ]] && { target_ip="${item}"; found=1; break; }
-                    done
-                    if [[ "${found}" -eq 0 ]]; then
-                        warn "未在白名单中找到: ${sel}"
-                        pause_key
-                        continue
-                    fi
+                mapfile -t targets < <(resolve_ip_selection "${sel}" "${ip_arr[@]}")
+                if [[ ${#targets[@]} -eq 0 ]]; then
+                    warn "未匹配到任何有效条目。"
+                    pause_key
+                    continue
                 fi
-                cur_note="$(get_ip_note "${target_ip}")"
-                echo -e "  目标 IP : ${BOLD}${target_ip}${NC}  当前备注: ${CYAN}${cur_note:-无}${NC}"
-                tty_read new_note "输入新备注（输入 - 或留空直接回车将清空备注）: "
+                echo -e "  已选中 ${BOLD}${#targets[@]}${NC} 条: ${CYAN}${targets[*]}${NC}"
+                tty_read new_note "输入统一新备注（输入 - 或直接回车将清空这些条目的备注）: "
+                local t
                 if [[ "${new_note}" == "-" || -z "${new_note}" ]]; then
-                    del_ip_note "${target_ip}"
-                    ok "已清空 ${target_ip} 的备注。"
+                    for t in "${targets[@]}"; do
+                        del_ip_note "${t}"
+                    done
+                    ok "已清空 ${#targets[@]} 条 IP 的备注。"
                 else
-                    set_ip_note "${target_ip}" "${new_note}"
-                    ok "已更新 ${target_ip} 备注为: ${new_note}"
+                    for t in "${targets[@]}"; do
+                        set_ip_note "${t}" "${new_note}"
+                    done
+                    ok "已批量更新 ${#targets[@]} 条 IP 备注为: ${new_note}"
                 fi
                 pause_key
                 ;;
@@ -1223,15 +1382,29 @@ menu_firewall() {
                 tty_read new_asns "输入 ASN 列表（逗号分隔，如 AS134972,AS41378）[当前: ${ALLOW_ASNS:-无}]: "
                 new_asns="$(normalize_csv "${new_asns:-${ALLOW_ASNS}}")"
                 [[ -z "${new_asns}" ]] && { warn "ASN 为空，已取消。"; continue; }
-                tty_read new_ports "输入这些 ASN 允许访问的端口（如 35222 / 23666,35222 / all）[当前: ${ASN_PORTS}]: "
-                new_ports="$(normalize_csv "${new_ports:-${ASN_PORTS}}")"
-                if ! validate_port_spec "${new_ports}"; then
+                echo -e "  ${DIM}格式: +41253 追加保留原端口 | -35222 移除端口 | 35222,41253 覆盖 | all 全端口${NC}"
+                tty_read new_ports "输入这些 ASN 允许访问的端口 [当前: ${ASN_PORTS}]: "
+                new_ports="${new_ports:-${ASN_PORTS}}"
+                local asn_pfx="" asn_chk="${new_ports}"
+                if [[ "${new_ports}" == +* || "${new_ports}" == -* ]]; then
+                    asn_pfx="${new_ports:0:1}"
+                    asn_chk="${new_ports:1}"
+                fi
+                asn_chk="$(normalize_csv "${asn_chk}" | tr '[:upper:]' '[:lower:]')"
+                if [[ -z "${asn_chk}" ]] || ! validate_port_spec "${asn_chk}"; then
                     err "端口格式无效: ${new_ports}"
                     pause_key
                     continue
                 fi
+                local merged_asn_p mrc=0
+                merged_asn_p="$(merge_port_spec "${ASN_PORTS}" "${asn_pfx}${asn_chk}")" || mrc=$?
+                if [[ "${mrc}" -ne 0 ]]; then
+                    err "端口变更无效（请检查当前是否为 all 或移除后为空）。"
+                    pause_key
+                    continue
+                fi
                 ALLOW_ASNS="${new_asns}"
-                ASN_PORTS="${new_ports}"
+                ASN_PORTS="${merged_asn_p}"
                 CONFIRM_ROLLBACK_SEC=0
                 build_and_apply_nftables
                 pause_key
