@@ -1,20 +1,21 @@
+[Uploading README.md…]()
 # vps-stealth-init
 
 适用于 **Debian 12/13** 和 **Ubuntu 22.04/24.04** 的新购 VPS 隐身加固与一键初始化中文交互面板，防止干净 IP 因开放端口暴露被全网扫描器探测和标记。
 
 ## 一键启动交互式菜单
 
-在任意 Debian / Ubuntu VPS 上直接执行即可启动中文交互面板：
+在任意 Debian / Ubuntu VPS 上直接执行即可启动中文交互面板（首次运行会自动安装快捷命令 `fw` 与 `vps-init`）：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh)
 ```
 
-或者安装到本地方便随时输入 `vps-init` 调出菜单：
+安装完成后，以后随时在终端输入以下任意一个快捷命令即可打开面板：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/a1195992737/Firewall/main/vps-init.sh -o /usr/local/bin/vps-init
-chmod +x /usr/local/bin/vps-init
+fw
+# 或
 vps-init
 ```
 
@@ -25,8 +26,12 @@ vps-init
 启动后顶部自动展示实时状态面板（系统、本机 IP、当前 SSH 来源 IP、SSH 端口、BBR/FQ、ZRAM、防火墙状态、已静默拦截包数、固定白名单、ASN 白名单以及是否检测到外部脚本残留脏表）：
 
 1. **一键全新 VPS 初始化**：交互确认 SSH 端口（默认 `55555`）、ZRAM 大小（默认 `1G`）、BBR+FQ、固定白名单 IP 与可选 ASN 白名单（一路回车即可用默认值）。
-2. **防火墙管理**：
-   - 修改固定白名单 IP（全端口 + Ping，自动保留现有 ASN，自动附带当前 `$SSH_CLIENT` 防锁死）
+2. **防火墙管理**（固定白名单竖向编号展示，显示 `[全端口]` / `[端口: xxx]`、`[当前SSH]` 与自定义备注）：
+   - 追加固定白名单 IP（保留原有 IP，支持无限追加、**单独指定放行端口**与备注、自动去重与中英文逗号/空格分隔）
+   - 删除固定白名单 IP（支持单个或批量如 `4,5,6` / `4-6`，同步清理端口与备注，自动跳过当前 SSH 来源 IP）
+   - 修改白名单 IP 的放行端口（支持单个或批量如 `4,5,6` / `4-6` / `all`；支持 **`+41253` 追加保留原端口**、`-35222` 移除端口、直接填覆盖、`all` 全端口，自带当前 SSH 防锁死保护）
+   - 修改 / 添加白名单 IP 备注（支持单个或批量如 `4,5` / `4-6` / `all`，持久化保存至 `/etc/vps-stealth-notes.tsv`）
+   - 覆盖重设全部固定白名单 IP（自动保留现有 ASN，自动附带当前 `$SSH_CLIENT` 防锁死）
    - 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀并聚合 IPv4/IPv6，支持限定端口如 `35222`，自动保留现有固定 IP）
    - 清空 ASN 白名单
    - 一键清理第三方脚本（如 `sing-box` 一键脚本）生成的 `iptables-nft` 脏表并重载
@@ -36,6 +41,7 @@ vps-init
 5. **开启 TCP BBR + FQ**（自动持久化）
 6. **系统全量状态验收**
 7. **重启 VPS**
-8. **检查并更新脚本**：从 GitHub Raw 拉取最新版，自动做 `bash -n` 语法校验与 SHA256 比对，更新后原地无缝重载（更新源地址会自动记住在 `/etc/vps-stealth-init.conf`，也可在脚本顶部修改 `DEFAULT_UPDATE_URL`）。
+8. **检查并更新脚本**：先查 GitHub 最新 commit SHA 再拉取（绕过 5 分钟 CDN 缓存），自动做 `bash -n` 校验与 SHA256 比对，原地无缝更新重载。
+9. **卸载本脚本 / 还原配置**：支持 3 档选择（仅删脚本与快捷命令 / 同时关闭清空防火墙 / 彻底还原防火墙 + ZRAM + BBR，保留 SSH 端口防断连）。
 
 > 提示：脚本同时保留了无交互命令行参数（运行 `vps-init --help` 查看），方便自动化批量部署。
