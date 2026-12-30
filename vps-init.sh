@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.2.1"
+SCRIPT_VERSION="1.3.0"
 DEFAULT_REPO="a1195992737/Firewall"
 DEFAULT_BRANCH="main"
 DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/${DEFAULT_REPO}/${DEFAULT_BRANCH}/vps-init.sh"
@@ -15,6 +15,7 @@ UPDATE_URL="${DEFAULT_UPDATE_URL}"
 INSTALL_PATH="/usr/local/bin/vps-init"
 SHORTCUT_PATH="/usr/local/bin/fw"
 STATE_FILE="/etc/vps-stealth-init.conf"
+NOTES_FILE="/etc/vps-stealth-notes.tsv"
 
 # Defaults
 SSH_PORT=""
@@ -114,6 +115,59 @@ normalize_csv() {
         }
         print out
     }'
+}
+
+get_ip_note() {
+    local target="$1"
+    [[ -f "${NOTES_FILE}" ]] || return 0
+    awk -F'\t' -v ip="${target}" '$1 == ip { note=substr($0, length($1)+2) } END { if (note != "") print note }' "${NOTES_FILE}"
+}
+
+set_ip_note() {
+    local target="$1"
+    local raw_note="$2"
+    local clean_note
+    clean_note="$(printf '%s' "${raw_note}" | tr '\r\n\t' '   ' | sed 's/^ *//; s/ *$//')"
+    local tmp_notes
+    tmp_notes="$(mktemp /tmp/vps-notes.XXXXXX)"
+    if [[ -f "${NOTES_FILE}" ]]; then
+        awk -F'\t' -v ip="${target}" '$1 != ip { print }' "${NOTES_FILE}" > "${tmp_notes}"
+    fi
+    if [[ -n "${clean_note}" ]]; then
+        printf '%s\t%s\n' "${target}" "${clean_note}" >> "${tmp_notes}"
+    fi
+    mv -f "${tmp_notes}" "${NOTES_FILE}"
+    chmod 600 "${NOTES_FILE}"
+}
+
+del_ip_note() {
+    set_ip_note "$1" ""
+}
+
+print_whitelist_table() {
+    local title="${1:-固定白名单}"
+    if [[ -z "${ALLOW_IPS}" ]]; then
+        echo -e "  ${title}: ${DIM}(未设置)${NC}"
+        return 0
+    fi
+    local ip_arr=()
+    IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
+    local cur_ip
+    cur_ip="$(current_ssh_ip)"
+    echo -e "  ${title} (共 ${BOLD}${#ip_arr[@]}${NC} 条):"
+    local idx=1
+    for item in "${ip_arr[@]}"; do
+        local note tag=""
+        note="$(get_ip_note "${item}")"
+        [[ -n "${cur_ip}" && "${item}" == "${cur_ip}" ]] && tag=" ${GREEN}[当前SSH]${NC}"
+        printf "    %b%2d.%b %-20s" "${GREEN}" "${idx}" "${NC}" "${item}"
+        if [[ -n "${note}" ]]; then
+            echo -e "${tag}  ${CYAN}# ${note}${NC}"
+        else
+            echo -e "${tag}"
+        fi
+        idx=$((idx + 1))
+    done
 }
 
 load_saved_state() {
@@ -361,7 +415,7 @@ EOF
     if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
         self_real="$(readlink -f "$0")"
     fi
-    rm -f "${SHORTCUT_PATH}" "${INSTALL_PATH}" "${STATE_FILE}" /tmp/nftables.conf.bak.vps-init
+    rm -f "${SHORTCUT_PATH}" "${INSTALL_PATH}" "${STATE_FILE}" "${NOTES_FILE}" /tmp/nftables.conf.bak.vps-init
     if [[ -n "${self_real}" && -f "${self_real}" ]]; then
         rm -f "${self_real}"
     fi
@@ -767,11 +821,11 @@ show_dashboard() {
     echo -e "  SSH 端口  : ${BOLD}${ssh_port}${NC}    拥塞控制: ${BOLD}${bbr_cc} + ${qdisc}${NC}"
     echo -e "  ZRAM Swap : ${BOLD}${zram_info}${NC}"
     echo -e "  防火墙    : ${nft_state}    已静默拦截: ${YELLOW}${drop_cnt}${NC}"
-    echo -e "  固定白名单: ${ALLOW_IPS:-${DIM}(未设置)${NC}}"
     echo -e "  ASN 白名单: ${ALLOW_ASNS:-${DIM}(未设置)${NC}}  ${DIM}(端口: ${ASN_PORTS})${NC}"
     echo -e "  快捷命令  : ${GREEN}fw${NC} / ${GREEN}vps-init${NC}"
+    print_whitelist_table "固定白名单"
     if [[ -n "${dirty_tables}" ]]; then
-        echo -e "  ${YELLOW}⚠ 检测到外部脚本残留表: ${dirty_tables}(建议选 2 -> 6 清理)${NC}"
+        echo -e "  ${YELLOW}⚠ 检测到外部脚本残留表: ${dirty_tables}(建议选 2 -> 7 清理)${NC}"
     fi
     echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
     echo -e "  ${GREEN}1.${NC} 一键全新 VPS 初始化（改 SSH 端口 + ZRAM + BBR/FQ + 隐身防火墙）"
@@ -850,29 +904,40 @@ menu_firewall() {
         load_saved_state
         echo ""
         echo -e "${BOLD}>>> 防火墙白名单管理${NC}"
-        echo -e "  当前固定 IP : ${ALLOW_IPS:-未设置}"
-        echo -e "  当前 ASN    : ${ALLOW_ASNS:-未设置}  (端口: ${ASN_PORTS})"
+        print_whitelist_table "当前固定 IP"
+        echo -e "  当前 ASN  : ${ALLOW_ASNS:-${DIM}(未设置)${NC}}  ${DIM}(端口: ${ASN_PORTS})${NC}"
         echo -e "${DIM}────────────────────────────────────────────────────────────${NC}"
-        echo "  1. 追加固定白名单 IP（保留原有 IP，可无限追加，支持逗号/空格分隔）"
-        echo "  2. 删除指定固定白名单 IP"
-        echo "  3. 覆盖重设全部固定白名单 IP"
-        echo "  4. 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀）"
-        echo "  5. 清空 ASN 白名单（仅保留固定 IP）"
-        echo "  6. 一键清理第三方脚本脏表并重载防火墙（如 sing-box 脚本残留）"
-        echo "  7. 查看当前完整 nftables 规则与计数"
+        echo "  1. 追加固定白名单 IP（保留原有，可顺手填备注）"
+        echo "  2. 删除指定固定白名单 IP（按编号或 IP）"
+        echo "  3. 修改 / 添加白名单 IP 备注"
+        echo "  4. 覆盖重设全部固定白名单 IP"
+        echo "  5. 设置 / 刷新 ASN 白名单（自动从 RIPEstat 拉取最新 BGP 前缀）"
+        echo "  6. 清空 ASN 白名单（仅保留固定 IP）"
+        echo "  7. 一键清理第三方脚本脏表并重载防火墙（如 sing-box 脚本残留）"
+        echo "  8. 查看当前完整 nftables 规则与计数"
         echo "  0. 返回主菜单"
         echo ""
         local ch=""
-        tty_read ch "请选择 [0-7]: "
+        tty_read ch "请选择 [0-8]: "
         case "${ch}" in
             1)
-                local add_ips=""
+                local add_ips="" add_note=""
                 tty_read add_ips "输入要追加的 IP / CIDR（多个用逗号或空格分隔）: "
                 add_ips="$(normalize_csv "${add_ips}")"
                 [[ -z "${add_ips}" ]] && { warn "未输入内容，已取消。"; continue; }
+                tty_read add_note "输入备注（直接回车跳过，多个 IP 将共用该备注）: "
                 ALLOW_IPS="$(normalize_csv "${ALLOW_IPS:+${ALLOW_IPS},}${add_ips}")"
                 CONFIRM_ROLLBACK_SEC=0
-                build_and_apply_nftables
+                if build_and_apply_nftables; then
+                    if [[ -n "${add_note}" ]]; then
+                        local new_arr=()
+                        IFS=',' read -ra new_arr <<<"${add_ips}"
+                        for nip in "${new_arr[@]}"; do
+                            set_ip_note "${nip}" "${add_note}"
+                        done
+                        ok "已保存备注: ${add_note}"
+                    fi
+                fi
                 pause_key
                 ;;
             2)
@@ -883,15 +948,8 @@ menu_firewall() {
                 fi
                 local ip_arr=()
                 IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
-                echo ""
-                echo "当前固定白名单列表："
-                local idx=1
-                for item in "${ip_arr[@]}"; do
-                    echo "  ${idx}. ${item}"
-                    idx=$((idx + 1))
-                done
                 local del_in="" target_ip=""
-                tty_read del_in "输入要删除的编号或 IP（回车取消）: "
+                tty_read del_in "输入上方列表中要删除的编号或 IP（回车取消）: "
                 [[ -z "${del_in}" ]] && { warn "已取消。"; continue; }
                 if [[ "${del_in}" =~ ^[0-9]+$ ]] && (( del_in >= 1 && del_in <= ${#ip_arr[@]} )); then
                     target_ip="${ip_arr[$((del_in - 1))]}"
@@ -925,10 +983,49 @@ menu_firewall() {
                 fi
                 ALLOW_IPS="$(IFS=','; echo "${kept[*]}")"
                 CONFIRM_ROLLBACK_SEC=0
-                build_and_apply_nftables
+                if build_and_apply_nftables; then
+                    del_ip_note "${target_ip}"
+                    ok "已删除白名单 IP: ${target_ip}"
+                fi
                 pause_key
                 ;;
             3)
+                if [[ -z "${ALLOW_IPS}" ]]; then
+                    warn "当前没有固定白名单 IP。"
+                    pause_key
+                    continue
+                fi
+                local ip_arr=()
+                IFS=',' read -ra ip_arr <<<"${ALLOW_IPS}"
+                local sel="" target_ip="" cur_note="" new_note=""
+                tty_read sel "输入上方列表中要备注的编号或 IP（回车取消）: "
+                [[ -z "${sel}" ]] && { warn "已取消。"; continue; }
+                if [[ "${sel}" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#ip_arr[@]} )); then
+                    target_ip="${ip_arr[$((sel - 1))]}"
+                else
+                    local found=0
+                    for item in "${ip_arr[@]}"; do
+                        [[ "${item}" == "${sel}" ]] && { target_ip="${item}"; found=1; break; }
+                    done
+                    if [[ "${found}" -eq 0 ]]; then
+                        warn "未在白名单中找到: ${sel}"
+                        pause_key
+                        continue
+                    fi
+                fi
+                cur_note="$(get_ip_note "${target_ip}")"
+                echo -e "  目标 IP : ${BOLD}${target_ip}${NC}  当前备注: ${CYAN}${cur_note:-无}${NC}"
+                tty_read new_note "输入新备注（输入 - 或留空直接回车将清空备注）: "
+                if [[ "${new_note}" == "-" || -z "${new_note}" ]]; then
+                    del_ip_note "${target_ip}"
+                    ok "已清空 ${target_ip} 的备注。"
+                else
+                    set_ip_note "${target_ip}" "${new_note}"
+                    ok "已更新 ${target_ip} 备注为: ${new_note}"
+                fi
+                pause_key
+                ;;
+            4)
                 local cur_ip def_ips new_ips
                 cur_ip="$(current_ssh_ip)"
                 def_ips="${ALLOW_IPS:-${cur_ip}}"
@@ -940,7 +1037,7 @@ menu_firewall() {
                 build_and_apply_nftables
                 pause_key
                 ;;
-            4)
+            5)
                 local new_asns new_ports
                 tty_read new_asns "输入 ASN 列表（逗号分隔，如 AS134972,AS41378）[当前: ${ALLOW_ASNS:-无}]: "
                 new_asns="$(normalize_csv "${new_asns:-${ALLOW_ASNS}}")"
@@ -953,14 +1050,14 @@ menu_firewall() {
                 build_and_apply_nftables
                 pause_key
                 ;;
-            5)
+            6)
                 ALLOW_ASNS=""
                 ASN_PORTS="all"
                 CONFIRM_ROLLBACK_SEC=0
                 build_and_apply_nftables
                 pause_key
                 ;;
-            6)
+            7)
                 if [[ -f /etc/nftables.conf ]]; then
                     nft -c -f /etc/nftables.conf
                     systemctl reload nftables
@@ -972,7 +1069,7 @@ menu_firewall() {
                 fi
                 pause_key
                 ;;
-            7)
+            8)
                 nft list tables 2>/dev/null || true
                 echo ""
                 nft list ruleset 2>/dev/null || err "nftables 未安装或无规则。"
